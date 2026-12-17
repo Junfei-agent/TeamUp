@@ -1339,13 +1339,16 @@ class DeliveryManager:
                             state = "waiting"
                         else:
                             driver = self._drivers.get(target.lease.kind)
-                            if (getattr(driver, "batch_tracking_available", False) or
-                                    getattr(driver, "one_shot_batch_available", False)):
+                            if getattr(driver, "one_shot_batch_available", False):
                                 state, selected_ids = await self._hand_off(
                                     token, session, notice, following=pending[index + 1:]
                                 )
                                 if selected_ids:
                                     dispatched = selected_ids
+                            elif getattr(driver, "batch_tracking_available", False):
+                                state, _ = await self._hand_off(
+                                    token, session, notice, following=pending[index + 1:]
+                                )
                             else:
                                 state, _ = await self._hand_off(token, session, notice)
                             if state == "in_flight":
