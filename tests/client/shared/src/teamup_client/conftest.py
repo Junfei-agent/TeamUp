@@ -4,6 +4,8 @@ import os
 import shutil
 import subprocess
 import sys
+import tempfile
+from pathlib import Path
 
 import pytest
 
@@ -52,3 +54,13 @@ def assert_inherited_private_acl():
         if sys.platform == "win32":
             _acl(path, "inherited")
     return check
+
+
+@pytest.fixture
+def short_socket_dir(tmp_path):
+    """Keep POSIX socket paths below platform limits; preserve pytest's Windows temp root."""
+    if sys.platform == "win32":
+        yield tmp_path
+    else:
+        with tempfile.TemporaryDirectory(prefix="tu-sock-", dir="/tmp") as directory:
+            yield Path(directory)

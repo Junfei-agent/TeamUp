@@ -2,6 +2,7 @@
 
 import asyncio
 import json
+import os
 import secrets
 import socket
 import subprocess
@@ -21,6 +22,8 @@ from teamup_client._daemon import handle
 from teamup_client._local import LocalError, listen, lock_endpoint
 from teamup_client.ipc import ClientError, attach, call
 from teamup_server.main import create_app
+
+from tests._source import CLIENT_PYTHONPATH
 
 
 def _secret() -> str:
@@ -80,10 +83,8 @@ class _FakeCoordinator:
         return release
 
 
-def test_ipc_roundtrip_and_attach(tmp_path):
-    socket_path = tmp_path / "client.sock"
-    if sys.platform != "win32":
-        tmp_path.chmod(0o700)
+def test_ipc_roundtrip_and_attach(short_socket_dir):
+    socket_path = short_socket_dir / "client.sock"
     coordinator = _FakeCoordinator()
     binding_key = _secret()
     session = {"id": "00000000-0000-4000-8000-000000000001", "kind": "codex"}
@@ -114,10 +115,8 @@ def test_ipc_roundtrip_and_attach(tmp_path):
     assert coordinator.released == 1
 
 
-def test_windows_ipc_lock_and_token_validation(tmp_path):
-    socket_path = tmp_path / "client.sock"
-    if sys.platform != "win32":
-        tmp_path.chmod(0o700)
+def test_windows_ipc_lock_and_token_validation(short_socket_dir):
+    socket_path = short_socket_dir / "client.sock"
     coordinator = _FakeCoordinator()
 
     async def scenario():
@@ -172,7 +171,7 @@ def test_config_read_and_save_account_token(tmp_path):
     assert reloaded.enrollment_key is None
 
 
-def test_end_to_end_native_client_serve_and_console(tmp_path):
+def test_end_to_end_native_client_serve_and_console(tmp_path, short_socket_dir):
     """Boot real teamup-server + teamup-client serve --console and verify IPC."""
     enrollment_key = _secret()
     port = _free_port()
@@ -188,7 +187,7 @@ def test_end_to_end_native_client_serve_and_console(tmp_path):
             assert time.monotonic() < deadline
             time.sleep(0.05)
 
-        socket_path = tmp_path / "client.sock"
+        socket_path = short_socket_dir / "client.sock"
         console_port = _free_port()
         sender_key, sender_token = _secret(), _secret()
         config_data = {
@@ -225,6 +224,7 @@ def test_end_to_end_native_client_serve_and_console(tmp_path):
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             text=True,
+            env={**os.environ, "PYTHONPATH": CLIENT_PYTHONPATH},
         )
         try:
             assert daemon.stdout is not None
