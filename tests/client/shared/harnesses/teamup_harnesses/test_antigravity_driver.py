@@ -135,3 +135,26 @@ def test_driver_propagates_permission_and_outcomes(tmp_path):
     assert not capture.exists()
     assert asyncio.run(driver(CONV_ID, None, "消息", permitted=lambda: True)) is True
     assert capture.read_text() == "called"
+
+
+def test_batch_budget_matches_real_subprocess_argv(monkeypatch, tmp_path):
+    capture = tmp_path / "argv.json"
+    script = "import json,sys;open(sys.argv[1],'w',encoding='utf-8').write(json.dumps(sys.argv[2:],ensure_ascii=False))"
+    driver = antigravity.AntigravityDriver((sys.executable, "-c", script, str(capture)))
+    text = '中文 😀 "escaped" \\path\\'
+    launch = asyncio.create_subprocess_exec
+    observed = []
+
+    async def record(*args, **kwargs):
+        observed.append(args)
+        return await launch(*args, **kwargs)
+
+    monkeypatch.setattr(antigravity.asyncio, "create_subprocess_exec", record)
+    assert asyncio.run(driver(CONV_ID, None, text)) is True
+    [argv] = observed
+    assert json.loads(capture.read_text(encoding="utf-8")) == list(argv[len(driver.command):])
+    units = len(subprocess.list2cmdline(argv).encode("utf-16-le")) // 2 + 1
+    monkeypatch.setattr(antigravity, "WINDOWS_COMMAND_LINE_LIMIT", units)
+    assert driver.batch_fits(CONV_ID, text)
+    monkeypatch.setattr(antigravity, "WINDOWS_COMMAND_LINE_LIMIT", units - 1)
+    assert not driver.batch_fits(CONV_ID, text)

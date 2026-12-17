@@ -42,6 +42,10 @@ def default_antigravity_command(platform=sys.platform, environ=None):
     return ()
 
 
+def _message_argv(command, address, text):
+    return (*command, "send-message", "--title=TeamUp mention", address, text)
+
+
 async def submit_antigravity(command, address, token, text, *, permitted=None):
     """Send one user message into an existing Antigravity Desktop conversation.
 
@@ -59,11 +63,7 @@ async def submit_antigravity(command, address, token, text, *, permitted=None):
         return False
     try:
         process = await asyncio.create_subprocess_exec(
-            *command,
-            "send-message",
-            "--title=TeamUp mention",
-            address,
-            text,
+            *_message_argv(command, address, text),
             stdin=asyncio.subprocess.DEVNULL,
             stdout=asyncio.subprocess.DEVNULL,
             stderr=asyncio.subprocess.DEVNULL,
@@ -95,8 +95,7 @@ class AntigravityDriver:
         return sys.platform == "win32"
 
     def batch_fits(self, address, text):
-        argv = [*self.command, "send-message", "--title=TeamUp mention", address, text]
-        command_line = subprocess.list2cmdline(argv)
+        command_line = subprocess.list2cmdline(_message_argv(self.command, address, text))
         return len(command_line.encode("utf-16-le", errors="surrogatepass")) // 2 + 1 <= WINDOWS_COMMAND_LINE_LIMIT
 
     async def __call__(self, address, token, text, *, permitted=None):
