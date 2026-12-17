@@ -1487,3 +1487,60 @@ def test_one_shot_keeps_each_room_board_and_global_order(monkeypatch, tmp_path):
             assert 'Room board v9:' in text and 'other-rules' in text and 'other-protocol' in text
             assert text.count('Room board v1:') == 2
     asyncio.run(run())
+
+
+@pytest.mark.parametrize("batch", [False, True], ids=["tracked-single", "tracked-batch"])
+def test_delivery_loop_keeps_tracked_submission_id_out_of_event_bookkeeping(tmp_path, batch):
+    class View(OneShotView):
+        async def verify_session_member(self, identity):
+            return {"member_id": MEMBER, "binding_epoch": 1, "wake_batches": batch}
+
+    class Tracked(Queue):
+        batch_tracking_available = True
+
+        async def submit_batch(self, address, marker, text, *, permitted):
+            assert permitted()
+            self.sent.append(text)
+            return {"status": "in_flight", "submission_id": "external-id"}
+
+        async def submit_tracked(self, address, marker, text, **kwargs):
+            if kwargs.get("permitted") is not None:
+                assert kwargs["permitted"]()
+            self.sent.append(text)
+            return {"status": "in_flight", "submission_id": "external-id"}
+
+    async def run():
+        with closing(sqlite3.connect(tmp_path / "tracked")) as db:
+            store, driver = NoticeStore(db), Tracked()
+            rig = Rig(store, view=View(), queue=driver)
+            async def sync(_session):
+                return None
+            rig.manager.sync_notifications = sync
+            for event in (1, 2):
+                rig.manager.enqueue_mention(rig.session, notice(event), "")
+            task = asyncio.create_task(rig.manager.deliver_loop(None, rig.session))
+            try:
+                async with asyncio.timeout(3):
+                    while not driver.sent:
+                        if task.done():
+                            task.result()
+                        await asyncio.sleep(0.01)
+                    while store.state("scope", 2)["harness_state"] is None:
+                        if task.done():
+                            task.result()
+                        await asyncio.sleep(0.01)
+                slot = store.dispatch_slot(rig.view.target.lease.dispatch_key)
+                assert slot is not None and slot.submission_id == "external-id"
+                assert len(driver.sent) == 1
+                if batch:
+                    assert slot.kind == "mention-batch"
+                    assert slot.confirmed[0] == (1, 2)
+                    assert "Event: 1," in driver.sent[0] and "Event: 2," in driver.sent[0]
+                else:
+                    assert slot.kind == "mention"
+                    assert store.state("scope", 2)["harness_state"] == "waiting"
+                assert not task.done()
+            finally:
+                task.cancel()
+                await asyncio.gather(task, return_exceptions=True)
+    asyncio.run(run())
