@@ -99,11 +99,20 @@ class _GuardedBody(httpx.AsyncByteStream):
         yield self._content
 
 
+def _wake_body(address: str, text: str) -> dict[str, str]:
+    request_id = hashlib.sha256((address + "\0" + text).encode()).hexdigest()
+    return {"sessionId": address, "text": text, "requestId": request_id}
+
+
+def _encode_wake_body(body: dict[str, str]) -> bytes:
+    return json.dumps(body).encode("utf-8")
+
+
 async def _post(client, url, token, body, permitted):
     if permitted is not None:
         if not permitted():
             raise _BlockedSubmission
-        payload = json.dumps(body).encode("utf-8")
+        payload = _encode_wake_body(body)
         request = client.build_request(
             "POST",
             url,
@@ -133,14 +142,15 @@ async def submit_zcode(state_path, address, token, text, *, permitted=None):
         url, bearer = _zcode_endpoint(state_path)
     except (OSError, ValueError, KeyError, TypeError, json.JSONDecodeError, RecursionError):
         return False
-    request_id = hashlib.sha256((address + "\0" + text).encode()).hexdigest()
+    body = _wake_body(address, text)
+    request_id = body["requestId"]
     try:
         async with httpx.AsyncClient(trust_env=False, timeout=ZCODE_TIMEOUT) as client:
             response = await _post(
                 client,
                 url,
                 bearer,
-                {"sessionId": address, "text": text, "requestId": request_id},
+                body,
                 permitted,
             )
     except (_BlockedSubmission, httpx.ConnectError, httpx.ConnectTimeout, httpx.PoolTimeout):
@@ -185,7 +195,7 @@ class WindowsZcodeDriver:
             return False
         try:
             units = len(text.encode("utf-16-le")) // 2
-            payload = json.dumps({"sessionId": address, "text": text, "requestId": "0" * 64}).encode("utf-8")
+            payload = _encode_wake_body(_wake_body(address, text))
         except (UnicodeError, ValueError):
             return False
         return units <= 256 * 1024 and len(payload) <= 1024 * 1024

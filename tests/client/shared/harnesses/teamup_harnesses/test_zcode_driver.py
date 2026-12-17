@@ -335,3 +335,32 @@ def test_one_shot_capability_only_enabled_on_windows(monkeypatch):
     monkeypatch.setattr(zcode, "sys", SimpleNamespace(platform="win32"))
     windows = zcode.zcode_driver("fixture")
     assert getattr(windows, "one_shot_batch_available", False) is True
+
+
+def test_batch_size_uses_actual_guarded_encoded_bytes_for_escaped_unicode(tmp_path, monkeypatch):
+    state = tmp_path / "bridge.json"
+    state.write_text(json.dumps({
+        "version": 1, "lifecycleStatus": "running", "pid": os.getpid(),
+        "url": "http://127.0.0.1:12345/wake", "port": 12345, "token": "s" * 43,
+    }))
+    original = httpx.AsyncClient
+    received = []
+    text = '引号" 斜线\\ 换行\n😀'
+    async def handle(request):
+        payload = await request.aread()
+        received.append(payload)
+        body = json.loads(payload)
+        return httpx.Response(200, json={
+            "sessionId": body["sessionId"], "requestId": body["requestId"],
+            "admission": "accepted", "delivery": "queued",
+        })
+    monkeypatch.setattr(httpx, "AsyncClient", lambda **kw: original(
+        **kw, transport=httpx.MockTransport(handle),
+    ))
+    driver = zcode.WindowsZcodeDriver(str(state))
+    assert driver.batch_fits("sess_a", text)
+    assert asyncio.run(driver("sess_a", None, text, permitted=lambda: True)) is True
+    expected = zcode._encode_wake_body(zcode._wake_body("sess_a", text))
+    assert received == [expected]
+    assert b"\\u5f15" in received[0] and b"\\ud83d\\ude00" in received[0]
+    assert len(expected) <= 1024 * 1024
