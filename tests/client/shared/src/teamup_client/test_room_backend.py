@@ -90,9 +90,10 @@ def test_one_room_through_authenticated_ipc_and_workspace():
                             )
                         )
                         assert a["member_id"] != b["member_id"]
-                        assert (await agent("a", "find_members", q="review"))[
-                            "members"
-                        ][1] == b
+                        members = (await agent("a", "find_members", q="review"))["members"]
+                        assert sorted(members, key=lambda member: member["member_id"]) == sorted(
+                            [a, b], key=lambda member: member["member_id"]
+                        )
                         room = (await agent("a", "list_rooms"))["rooms"][0]["room_id"]
                         params = {
                             "room_id": room,
@@ -129,8 +130,16 @@ def test_one_room_through_authenticated_ipc_and_workspace():
                             == 2
                         )
                         assert snapshot["rooms"][0]["id"] == room
+                        assert {session["member_id"] for session in snapshot["sessions"]} == {
+                            a["member_id"], b["member_id"]
+                        }
+                        assert {membership["session"] for membership in snapshot["rooms"][0]["memberships"]} == {
+                            session["id"] for session in snapshot["sessions"]
+                        }
                         assert "wake" not in snapshot["capabilities"]
-                        query = {"room": room, "session": snapshot["sessions"][0]["id"]}
+                        b_session = next(session["id"] for session in snapshot["sessions"]
+                                         if session["member_id"] == b["member_id"])
+                        query = {"room": room, "session": b_session}
                         for bad in (
                             {"limit": "abc"},
                             {"before": "0"},
