@@ -159,6 +159,9 @@ class DshController:
                     self.send_error(404)
                     return
                 if self.headers.get("Authorization") != "Bearer " + target.token:
+                    # Drain the synthetic POST before closing. An unread body
+                    # can reset the connection and obscure a definitive 401.
+                    self.rfile.read(int(self.headers["Content-Length"]))
                     self.send_error(401)
                     return
                 body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
