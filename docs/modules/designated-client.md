@@ -55,7 +55,9 @@ Load the fixture through the existing Client configuration loader. Require an
 explicit `dsh_state`. Reject missing, null, relative or NUL-containing values
 at load time, before attaching any driver or issuing any request. An explicit
 `dsh_state` suppresses the one-time `DSH_HOME` migration. An empty string
-takes precedence over any pin and reports `driver_disabled`. A nonempty value
+takes precedence over any pin and reports `driver_disabled`. If a pin exists,
+a DSH connect with this empty value clears it inside the disposable fixture
+profile. Loading the profile alone does not clear it. A nonempty value
 names an absolute state path inside the disposable directory.
 Carry only DSH settings through
 `ClientConfig`. The designated installation retains authority, identity,
