@@ -1,6 +1,7 @@
 """Real invitation acceptance and harness wake across a Client restart."""
 
 import asyncio
+import re
 import sys
 
 import pytest
@@ -93,7 +94,7 @@ async def run_wake(provider):
         await peers.grant_wake(room)
         await check_attachment(peers)
         # A designated authority stays up when MCP exits. Its DSH lease
-        # persists, so explicitly disconnect wake before closing the peer.
+        # persists (mcp-client-v1.md:190), so release wake before closing MCP.
         persistent = peers.controller is not None and provider != "native"
         if persistent:
             assert not (await tool(peers.b, "release_wake"))["wake_connected"]
@@ -203,9 +204,10 @@ async def reject(provider):
             text = notice["text"]
             assert text.startswith("[TeamUp system notice — DO NOT RECONNECT]")
             assert "wake_event_id" not in text
-            for event in (denied, delivered):
-                assert f"Event: {event}" not in text
-                assert f"wake-{event}" not in text
+            # Compare complete identifiers, not digits inside a UUID or session key.
+            identifiers = re.findall(r"(?<![\w-])(?:msg-|wake-)?(\d+)(?![\w-])", text)
+            for value in (denied, delivered, ping["message_id"], next_ping["message_id"]):
+                assert str(value) not in identifiers
             assert await matching_event(successor, room, next_ping) == delivered
             assert peers.controller.attempts == len(peers.received) == 1
         for row in peers.received:

@@ -117,6 +117,8 @@ def _dsh_connect_hook(path, socket_path, *, explicit_only=False):
             if config.dsh_state == "" and config.dsh_state_pinned is not None:
                 write_dsh_pin(path, data, contents, pinned=None, migrated=True)
             return True, config.dsh_state
+        # A fixture may have changed since startup. Never discover a host
+        # endpoint if its required explicit state field has disappeared.
         if explicit_only:
             return False, None
         resolved = default_dsh_state()
