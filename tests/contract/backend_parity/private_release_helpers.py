@@ -2,6 +2,7 @@
 
 import asyncio
 import json
+import os
 import secrets
 import subprocess
 import sys
@@ -9,13 +10,14 @@ import tempfile
 import threading
 from contextlib import AsyncExitStack, asynccontextmanager, contextmanager
 from datetime import UTC, datetime, timedelta
+from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 
 import httpx
 import uvicorn
 from teamup_server.main import create_app
 
-from tests._env import minimal_env
+from tests._env import assert_isolated_drivers, isolated_client_config, minimal_env
 from tests._source import CLIENT_PYTHONPATH, ROOT
 from tests.integration.test_loop import (
     Developer,
@@ -82,9 +84,7 @@ def installation(*names):
         port = available_port()
         peers = [Developer(root, name, port) for name in names]
         storage = (
-            provision_private_root(root / "data")
-            if sys.platform == "win32"
-            else root
+            provision_private_root(root / "data") if sys.platform == "win32" else root
         )
         seed_accounts(storage / "server.db", *peers)
         with Authority(storage, port).running() as authority:
@@ -133,6 +133,108 @@ async def accept(agent, room, invitation):
     assert (await tool(agent, "binding_status"))["pending_invitations"] == 0
 
 
+class DshController:
+    """One-shot loopback controller. Count attempts separately from accepted wakes."""
+
+    def __init__(self, directory, session_id):
+        self.path = directory / "wake-state.json"
+        self.session_id = session_id
+        self.token = secrets.token_urlsafe(32)
+        self.received = []
+        self.attempts = 0
+        self.wrong_session = False
+        self.mismatched = 0
+
+    @contextmanager
+    def running(self):
+        target = self
+
+        class Handler(BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                pass
+
+            def do_POST(self):
+                target.attempts += 1
+                if self.path != "/wake":
+                    self.send_error(404)
+                    return
+                if self.headers.get("Authorization") != "Bearer " + target.token:
+                    self.send_error(401)
+                    return
+                body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+                if body.get("sessionId") != target.session_id:
+                    self.send_error(403)
+                    return
+                session = "wrong" if target.wrong_session else target.session_id
+                if target.wrong_session:
+                    target.mismatched += 1
+                else:
+                    target.received.append(body)
+                self.send_response(200)
+                self.end_headers()
+                self.wfile.write(
+                    json.dumps({"ok": True, "sessionId": session}).encode()
+                )
+
+        with HTTPServer(("127.0.0.1", 0), Handler) as server:
+            port = server.server_port
+            state = {
+                "version": 1,
+                "lifecycleStatus": "running",
+                "token": self.token,
+                "port": port,
+                "pid": os.getpid(),
+                "url": f"http://127.0.0.1:{port}/wake",
+            }
+            self.path.write_text(json.dumps(state), encoding="utf-8")
+            thread = threading.Thread(target=server.serve_forever, args=(0.05,))
+            thread.start()
+            try:
+                yield self
+            finally:
+                server.shutdown()
+                thread.join()
+                self.path.unlink()
+
+    def configure(self, profile, socket_path):
+        config = (
+            json.loads(profile.read_text(encoding="utf-8"))
+            if profile.exists()
+            else {
+                "socket_path": str(socket_path),
+                "server_url": "http://127.0.0.1",
+                "bindings": [],
+            }
+        )
+        config = isolated_client_config(config)
+        config["dsh_state"] = str(self.path)
+        assert_isolated_drivers(config, ("claude-code", "dsh"))
+        profile.write_text(json.dumps(config), encoding="utf-8")
+
+
+async def check_dsh_refusals():
+    """Exercise the real one-shot driver against a separate controller."""
+    from teamup_harnesses.dsh import dsh_driver
+
+    with tempfile.TemporaryDirectory() as folder:
+        receiver = DshController(Path(folder), secrets.token_hex(8))
+        with receiver.running():
+            driver = dsh_driver(str(receiver.path))
+            assert driver is not None
+            # Controller rotation leaves the state file stale.
+            receiver.token = secrets.token_urlsafe(32)
+            assert await driver(receiver.session_id, None, "stale") is False
+            assert receiver.attempts == 1 and not receiver.received
+            # The same driver must reread the new bearer on submission.
+            state = json.loads(receiver.path.read_text(encoding="utf-8"))
+            state["token"] = receiver.token
+            receiver.path.write_text(json.dumps(state), encoding="utf-8")
+            receiver.wrong_session = True
+            assert await driver(receiver.session_id, None, "mismatch") is False
+            assert receiver.attempts == 2 and not receiver.received
+            assert receiver.mismatched == 1
+
+
 class Harness:
     """A disposable Claude Code receiver, with no model calls."""
 
@@ -172,6 +274,7 @@ class NativePeers:
         self.bob = bob
         self.env = env
         self.received = harness.received if harness else []
+        self.controller = None
 
     async def disconnect_b(self):
         await self.reader.aclose()
@@ -222,18 +325,30 @@ async def peers_for(provider, *, harness=False, secure_private=True):
             config["secure_private"] = False
             alice.config_path.write_text(json.dumps(config))
         async with AsyncExitStack() as stack:
-            env = (
-                await stack.enter_async_context(receiver.listening())
-                if harness
-                else None
-            )
-            peers = NativePeers(authority, bob, env, receiver)
+            controller = None
+            if harness and sys.platform == "win32":
+                controller = stack.enter_context(
+                    DshController(bob.config_path.parent, receiver.session_id).running()
+                )
+                controller.configure(bob.config_path, bob.socket_path)
+                env = {"TEAMUP_DSH_SESSION": receiver.session_id}
+            else:
+                env = (
+                    await stack.enter_async_context(receiver.listening())
+                    if harness
+                    else None
+                )
+            peers = NativePeers(authority, bob, env, controller or receiver)
+            peers.controller = controller
             peers.alice = alice
             stack.enter_context(alice.daemon())
             peers.a = await stack.enter_async_context(alice.agent())
             if secure_private:
                 if harness:
-                    third = bob.agent({"CLAUDE_CODE_SESSION_ID": "replacement"})
+                    key = (
+                        "TEAMUP_DSH_SESSION" if controller else "CLAUDE_CODE_SESSION_ID"
+                    )
+                    third = bob.agent({key: "replacement"})
                 else:
                     stack.enter_context(carol.daemon())
                     third = carol.agent()

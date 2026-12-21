@@ -13,6 +13,8 @@ from teamup_client._local import LocalError
 from teamup_client.communication import ProviderError
 from teamup_client.ipc import ClientError, call, profile_binding
 
+from tests._env import isolated_client_config
+
 
 class Transport:
     author_id = "BTEAM"
@@ -266,3 +268,89 @@ def test_serve_rejects_nonprivate_profile_directory(tmp_path):
         asyncio.run(serve())
     assert not (root / "client.sock").exists()
     assert not (root / "owner.json").exists()
+
+
+def fixture_config(path, root, **settings):
+    data = isolated_client_config(
+        {
+            "server_url": "http://127.0.0.1:1",
+            "socket_path": str(root / "client.sock"),
+            "bindings": [],
+        }
+    )
+    data.update(settings)
+    path.write_text(json.dumps(data), encoding="utf-8")
+    path.chmod(0o600)
+
+
+@pytest.mark.parametrize("bad", ["relative.json", None, "invalid\0path"])
+def test_fixture_rejected_before_attachment(tmp_path, monkeypatch, bad):
+    profile = tmp_path / "fixture.json"
+    fixture_config(profile, tmp_path, dsh_state=bad)
+    attempts = []
+
+    def forbidden(*args, **kwargs):
+        attempts.append(True)
+        pytest.fail("invalid fixture reached driver construction or transport")
+
+    monkeypatch.setattr(main, "drivers", forbidden)
+    monkeypatch.setattr(Transport, "authorize", forbidden)
+
+    async def run():
+        for transport in (None, Transport()):
+            with pytest.raises(main.ConfigError, match="transport" if transport is None else "dsh_state"):
+                async with main.designated_client(
+                    tmp_path, transport=transport, fixture_profile=profile
+                ):
+                    pytest.fail("invalid profile activated")
+        assert not attempts
+
+    asyncio.run(run())
+
+
+def test_fixture_does_not_discover_or_replace_designated_profile(monkeypatch):
+    async def run(directory):
+        root = directory / "a"
+        decoy = directory / "decoy"
+        decoy.mkdir()
+        marker = decoy / "client.json"
+        marker.write_text("{}", encoding="utf-8")
+        monkeypatch.setenv("DSH_HOME", str(decoy))
+        monkeypatch.setenv("TEAMUP_PROFILE", str(marker))
+        original = type(os.environ).__getitem__
+
+        def guard(env, key):
+            if key == "DSH_HOME" or key.startswith("TEAMUP_"):
+                pytest.fail("unexpected inherited configuration lookup")
+            return original(env, key)
+
+        _designated.provision(
+            root, provider="slack", fields={"workspace": "TT", "room": "CC"},
+            author_id="BTEAM",
+        )
+        profile = root / "fixture.json"
+        fixture_config(profile, root, dsh_state="", dsh_state_pinned=str(decoy / "pin"))
+        saved = profile.read_bytes()
+        def reject_write(*args):
+            pytest.fail("activation attempted to modify the environment")
+
+        with monkeypatch.context() as context:
+            context.setattr(type(os.environ), "__getitem__", guard)
+            context.setattr(type(os.environ), "__setitem__", reject_write)
+            context.setattr(type(os.environ), "__delitem__", reject_write)
+            async with main.designated_client(
+                root, transport=Transport(), notify_command=(), fixture_profile=profile
+            ) as active:
+                assert active.config.dsh_state == ""
+                assert active.config.server_url.startswith("designated://")
+                assert active.config.installs[0].harness_instance_id == "designated"
+                assert active.config.socket_path == root / "client.sock"
+                assert active.config.account_token
+        assert profile.read_bytes() == saved
+        assert os.environ["DSH_HOME"] == str(decoy)
+        assert os.environ["TEAMUP_PROFILE"] == str(marker)
+        assert list(decoy.iterdir()) == [marker]
+        assert marker.read_bytes() == b"{}"
+
+    with TemporaryDirectory(dir=None if os.name == "nt" else "/tmp") as directory:
+        asyncio.run(run(Path(directory)))

@@ -18,7 +18,7 @@ from contextlib import (
     nullcontext,
     suppress,
 )
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from functools import partial
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -104,7 +104,7 @@ def build_coordinator(
     return coordinator
 
 
-def _dsh_connect_hook(path, socket_path):
+def _dsh_connect_hook(path, socket_path, *, explicit_only=False):
     """The one in-process writer of the DSH pin, used when a DSH session connects."""
 
     def hook():
@@ -117,6 +117,8 @@ def _dsh_connect_hook(path, socket_path):
             if config.dsh_state == "" and config.dsh_state_pinned is not None:
                 write_dsh_pin(path, data, contents, pinned=None, migrated=True)
             return True, config.dsh_state
+        if explicit_only:
+            return False, None
         resolved = default_dsh_state()
         if resolved and resolved != config.dsh_state_pinned:
             write_dsh_pin(path, data, contents, pinned=resolved, migrated=True)
@@ -154,7 +156,7 @@ def _migrate_dsh_pin(path, config, data, contents):
 async def _activate_client(
     runtime, config, open_desktop, *, signed_in_console=False, transport_ready=None,
     renewal_secret: str | None = None, headless_secret: str | None = None, upstream=None,
-    profile_path=None,
+    profile_path=None, fixture_only=False,
 ):
     async with AsyncExitStack() as startup:
         if upstream is None:
@@ -197,7 +199,7 @@ async def _activate_client(
             open_console=open_console,
             transport_ready=transport_ready,
             dsh_connect=(
-                _dsh_connect_hook(profile_path, config.socket_path)
+                _dsh_connect_hook(profile_path, config.socket_path, explicit_only=fixture_only)
                 if profile_path is not None
                 else None
             ),
@@ -282,11 +284,30 @@ async def _projector(root, transport, clock=None, *, verify=True):
 @asynccontextmanager
 async def designated_client(
     root: Path, *, transport: HistoryRoom | None = None, clock=None, notify_command=None,
+    fixture_profile: Path | None = None,
 ):
     """Activate the same authenticated Client pipeline with an in-process authority."""
+    fixture = None
+    if fixture_profile is not None:
+        if transport is None:
+            raise ConfigError("A fixture profile requires an injected transport")
+        fixture = read_config(fixture_profile)
+        if fixture.dsh_state is None:
+            raise ConfigError("An explicit fixture dsh_state is required")
+        if fixture.dsh_state and not Path(fixture.dsh_state).resolve().is_relative_to(
+            fixture_profile.resolve().parent
+        ):
+            raise ConfigError("Fixture state must stay inside the fixture directory")
     async with _projector(root, transport, clock) as (installation, projection):
         secret = secrets.token_urlsafe(32)
         config = installation.config(notify_command, renewal_secret=secret)
+        if fixture is not None:
+            config = replace(
+                config, dsh_state=fixture.dsh_state,
+                dsh_state_pinned=fixture.dsh_state_pinned,
+                dsh_pin_migrated=fixture.dsh_pin_migrated,
+                codex_command=(), kimi_state="", antigravity_command=(), zcode_state="",
+            )
         key = owner_key(config)
         upstream = LocalAuthorityUpstream(
             installation.core, secure_private=config.secure_private, projection=projection,
@@ -297,6 +318,7 @@ async def designated_client(
             desktop = await resources.enter_async_context(desktop_console(str(root)))
             reader = await _activate_client(
                 resources, config, desktop, upstream=upstream, headless_secret=secret,
+                profile_path=fixture_profile, fixture_only=fixture is not None,
             )
             url = await resources.enter_async_context(serve_console(reader))
             resources.enter_context(_designated.owner_grant(root, key))

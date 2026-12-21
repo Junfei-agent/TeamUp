@@ -1,6 +1,6 @@
 """Single-host release fixture with real MCP, IPC and provider adapters.
 
-Only the Slack/Feishu HTTP boundary and the disposable Claude receiver are
+Only the Slack/Feishu HTTP boundary and the disposable wake receiver are
 synthetic. A child process holds the actual authority so a kill loses its RAM.
 The wire captures only test traffic in a private temporary directory.
 """
@@ -23,7 +23,7 @@ from teamup_client.ipc import call
 from teamup_client.providers.feishu import Feishu
 from teamup_client.providers.slack import Slack
 
-from tests._env import minimal_env
+from tests._env import identity_source, minimal_env
 from tests._source import MCP_PYTHONPATH, ROOT
 from tests.integration.test_loop import tool
 
@@ -264,7 +264,7 @@ class Wire:
         )
 
 
-async def _serve(provider, root, wire_dir):
+async def _serve(provider, root, wire_dir, *profiles):
     from teamup_client.main import designated_client
 
     wire = Wire(provider, wire_dir)
@@ -282,6 +282,7 @@ async def _serve(provider, root, wire_dir):
             transport=wire.transport(http),
             clock=clock,
             notify_command=(),
+            fixture_profile=Path(profiles[0]) if profiles else None,
         ) as active,
     ):
         install = active.config.installs[0]
@@ -315,6 +316,7 @@ class Peers:
         self.received = []
         self._ids = [secrets.token_hex(8) for _ in range(3)]
         self._server_env = {}
+        self.controller = None
 
     async def _start(self):
         return await asyncio.create_subprocess_exec(
@@ -324,6 +326,7 @@ class Peers:
             self.wire.provider,
             str(self.root),
             str(self.wire.path),
+            *([str(self.root / "fixture.json")] if self.controller else []),
             env=minimal_env({"PYTHONPATH": MCP_PYTHONPATH}, home=self.wire.path),
             cwd=ROOT,
             stdin=asyncio.subprocess.PIPE,
@@ -424,13 +427,18 @@ class Peers:
             "PYTHONPATH": MCP_PYTHONPATH,
             "TEAMUP_SOCKET": self.socket,
             "TEAMUP_BINDING_KEY": self.key,
-            "CLAUDE_CODE_SESSION_ID": self._ids[index],
+            (
+                "TEAMUP_DSH_SESSION" if self.controller else "CLAUDE_CODE_SESSION_ID"
+            ): self._ids[index],
         }
         if index == 1:
             env.update(self._server_env)
+        args = ["-m", "teamup_mcp.main"]
+        if source := identity_source(env):
+            args.extend(["--identity-source", source])
         launch = StdioServerParameters(
             command=sys.executable,
-            args=["-m", "teamup_mcp.main", "--identity-source", "claude-code"],
+            args=args,
             env=minimal_env(env, home=self.wire.path),
         )
         reads, writes = await stack.enter_async_context(stdio_client(launch))
@@ -462,9 +470,19 @@ async def authority_peers(provider, root, *, secure_private=True, harness=False)
             secure_private=secure_private,
         )
         async with AsyncExitStack() as stack:
+            if harness and sys.platform == "win32":
+                from .private_release_helpers import DshController
+
+                peers.controller = stack.enter_context(
+                    DshController(peers.root, peers._ids[1]).running()
+                )
+                peers.controller.configure(
+                    peers.root / "fixture.json", peers.root / "client.sock"
+                )
+                peers.received = peers.controller.received
             await peers.restart()
             stack.push_async_callback(peers.stop)
-            if harness:
+            if harness and not peers.controller:
                 path = wire.path / "receiver.sock"
                 receiver = await asyncio.start_unix_server(peers.receive, path)
                 path.chmod(0o600)
@@ -536,4 +554,6 @@ async def designated_room(provider, count, *, successor=False):
 
 
 if __name__ == "__main__":
-    asyncio.run(_serve(sys.argv[1], Path(sys.argv[2]), Path(sys.argv[3])))
+    asyncio.run(
+        _serve(sys.argv[1], Path(sys.argv[2]), Path(sys.argv[3]), *sys.argv[4:])
+    )

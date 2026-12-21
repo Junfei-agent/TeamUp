@@ -1,11 +1,13 @@
 """Real invitation acceptance and harness wake across a Client restart."""
 
 import asyncio
+import sys
 
 import pytest
 
 from .private_release_helpers import (
     accept,
+    check_dsh_refusals,
     invite,
     peers_for,
     private_room,
@@ -24,6 +26,14 @@ async def mention(lead, room, recipient, key):
         client_message_id=key,
         text=f"Review {key}",
     )
+
+
+async def check_attachment(peers):
+    status = await tool(peers.b, "binding_status")
+    expected = "dsh" if sys.platform == "win32" else "claude-code"
+    assert status["session"]["harness"] == expected
+    assert status["wake_connected"] and status["wake_capable"]
+    assert (peers.controller is not None) == (expected == "dsh")
 
 
 async def run_wake(provider):
@@ -50,18 +60,35 @@ async def run_wake(provider):
         rooms = (await tool(peers.b, "list_rooms"))["rooms"]
         assert sum(r["room_id"] == room for r in rooms) == 1
         await peers.grant_wake(room)
+        await check_attachment(peers)
+        # A designated authority stays up when MCP exits. Its DSH lease
+        # persists, so explicitly disconnect wake before closing the peer.
+        persistent = peers.controller is not None and provider != "native"
+        if persistent:
+            assert not (await tool(peers.b, "release_wake"))["wake_connected"]
         await peers.disconnect_b()
         ping = await mention(lead, room, member, "offline")
         assert await mention(lead, room, member, "offline") == ping
         assert not peers.received
+        if peers.controller:
+            assert peers.controller.attempts == 0
         await peers.reconnect_b()
         assert await register(peers.b, "Reader") == member
+        if persistent:
+            assert (await tool(peers.b, "connect_wake"))["wake_connected"]
         async with asyncio.timeout(15):
             while not peers.received:
                 await asyncio.sleep(0.05)
+        await check_attachment(peers)
         (frames,) = peers.received
-        assert frames[0]["type"] == "auth"
-        assert f"msg-{ping['message_id']}" in frames[1]["message"]["content"]
+        if peers.controller:
+            assert frames["sessionId"] == peers.controller.session_id
+            content = frames["text"]
+        else:
+            assert frames[0]["type"] == "auth"
+            assert frames[1]["type"] == "user"
+            content = frames[1]["message"]["content"]
+        assert f"msg-{ping['message_id']}" in content
         (event,) = [
             n["event_id"]
             for n in (await tool(peers.b, "notifications"))["notifications"]
@@ -80,11 +107,15 @@ async def run_wake(provider):
         history = (await tool(peers.b, "read_messages", room_id=room))["messages"]
         assert [row["text"] for row in history].count("Reviewed") == 1
         assert len(peers.received) == 1
+        if peers.controller:
+            assert peers.controller.attempts == 1
         if provider != "native":
             assert peers.wire.requests == before
 
 
 async def reject(provider):
+    if sys.platform == "win32":
+        await check_dsh_refusals()
     async with peers_for(provider, harness=True) as peers:
         lead, peer, successor = peers.a, peers.b, peers.c
         await register(lead, "Lead")
@@ -113,6 +144,7 @@ async def reject(provider):
         }
         await accept(peer, room, await invite(lead, room, member, "valid"))
         await peers.grant_wake()
+        await check_attachment(peers)
         ping = await mention(lead, room, member, "permission-denied")
         async with asyncio.timeout(10):
             while not any(
@@ -121,6 +153,8 @@ async def reject(provider):
             ):
                 await asyncio.sleep(0.05)
         assert not peers.received
+        if peers.controller:
+            assert peers.controller.attempts == 0
         status = await tool(
             successor,
             "connect_binding",
@@ -137,6 +171,15 @@ async def reject(provider):
                 for n in (await tool(successor, "notifications"))["notifications"]
             ):
                 await asyncio.sleep(0.05)
+        if peers.controller:
+            # The displaced session receives a system notice, never a mention.
+            assert peers.controller.attempts == len(peers.received)
+            assert len(peers.received) <= 1
+            for notice in peers.received:
+                assert notice["text"].startswith(
+                    "[TeamUp system notice — DO NOT RECONNECT]"
+                )
+                assert "wake_event_id" not in notice["text"]
         for row in peers.received:
             assert "permission-denied" not in str(row)
             assert "after-handoff" not in str(row)
