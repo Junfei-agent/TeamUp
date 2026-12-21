@@ -33,6 +33,99 @@ The designated host owns a startup check and a retry timer for the [projection](
 
 `designated-status --root ROOT` reports the new redacted projection fields and the distinct `stalled` state, so its consumers and the Console must handle that state value. Status reads have no side effects, and the decision audit is unchanged. A delivered copy outside the newest page cannot be verified, and an unknown send that never landed ends stalled with abandonment as its only exit, which skips the row without retransmitting it. A deeper owner scan is a possible later version; this release reads one newest page only.
 
+## DSH fixture profile for contract tests (draft)
+
+This proposal covers the Windows wake and invitation release tests. It does
+not expose a production setting. The proposed Client entry point is
+
+```python
+designated_client(root, *, transport=None, clock=None, notify_command=None,
+                  fixture_profile: Path | None = None)
+```
+
+Only a contract caller supplying an injected `HistoryRoom` may pass a
+disposable profile. Reject a profile without that transport before activation.
+Omitting the profile preserves existing startup behavior. Neither the CLI,
+MCP tools nor provider messages can select a profile. The composition root
+wires existing components. All controllers and transport doubles live in tests.
+
+### Configuration and isolation
+
+Load the fixture through the existing Client configuration loader. Require an
+explicit `dsh_state`. Reject missing, null, relative or NUL-containing values
+at load time, before attaching any driver or issuing any request. An explicit
+`dsh_state` suppresses the one-time `DSH_HOME` migration. An empty string
+takes precedence over any pin and reports `driver_disabled`. A nonempty value
+names an absolute state path inside the disposable directory.
+Carry only DSH settings through
+`ClientConfig`. The designated installation retains authority, identity,
+bindings, credentials and IPC configuration. Never replace its profile or
+change its deployment pin.
+
+Use the ordinary Client pin precedence, connect refresh, state reader and
+[readiness reasons and fix actions](mcp-client-v1.md). Confine all pin writes
+and migration to the disposable directory. Point `DSH_HOME` at a decoy in an
+isolated test process. Assert that the Client never reads the decoy and never
+writes `dsh_pin_migrated` outside the disposable directory.
+
+Profile selection and configuration must never read inherited `TEAMUP_*`
+variables, access a host profile or mutate the host environment. Use the [test isolation rules](harness-delivery.md)
+in `tests/_env.py` for every process and configuration. Disable discovery,
+enable only the fixture endpoint, and assert the expected driver set.
+For each DSH peer, explicitly set a distinct synthetic `TEAMUP_DSH_SESSION`
+in the MCP launch environment built by `tests/_env.py`. Never inherit a
+session reference from the host.
+
+### Delivery and failure evidence
+
+Use the shared DSH validator unchanged. Build the driver at startup and
+re-read and validate the state file at the selected path on every submission.
+An unusable configured driver reports `driver_unavailable`. Fail the positive
+fixture setup if the expected driver is unavailable. Never skip or fall back.
+For Windows, start an authenticated loopback controller on an ephemeral port
+before activation and retain it across reconnects. Count all attempts,
+including rejected requests, without logging secrets. Stop the controller
+after the clients exit.
+
+Require HTTP 200, `ok=true` and the exact target `sessionId` for one-shot
+acceptance. In isolated negative steps rotate the controller bearer while
+retaining stale state, then separately return success with a wrong session ID.
+Each step must yield one attempt, definitive refusal, no credited delivery and
+no retry. A lost response after submission leaves the outcome unknown. Never
+retry blindly. These checks establish neither state-file ACL enforcement nor
+literal-IP-only validation.
+
+### Acceptance matrix
+
+Run both existing nodes in `test_release_wake_and_invitations.py` for each
+provider. Assert the attached lease kind and inspect actual transport traffic.
+
+| Provider | Positive node | Negative node | Additional invariant |
+| --- | --- | --- | --- |
+| Native | `test_v1[native-wake_and_invitations]` | `test_negative[native-wake_and_invitations]` | Preserve the Native Client restart |
+| Slack | `test_v1[slack-wake_and_invitations]` | `test_negative[slack-wake_and_invitations]` | Public wire trace unchanged from baseline |
+| Feishu | `test_v1[feishu-wake_and_invitations]` | `test_negative[feishu-wake_and_invitations]` | Public wire trace unchanged from baseline |
+
+- **Positive.** One pending invitation, room hidden until acceptance, one
+  membership after retry. Disconnect the granted recipient. Retry the same
+  mention and require the same receipt with no offline submission. Reconnect
+  the same member and require one authenticated wake for that session and
+  message, plus one matching notification. Retry the event-keyed reply and
+  require the same receipt. Reconnect again and verify one reply and no
+  second wake.
+- **Negative.** Refuse revoked and expired invitations, keep the room hidden,
+  then accept a fresh invitation. Without a room grant, deliver only the
+  notification. Force a handoff with wake disabled, refuse the displaced
+  binding and verify the successor receives its notification. Neither
+  mention may submit a wake.
+
+On POSIX retain the `claude-code` lease, real Unix socket driver, auth and
+user frame assertions, and zero DSH attempts. On Windows require a `dsh`
+lease and label results **DSH driver against a fake controller**. Require all
+six nodes to pass without skips and rerun the [stock release gate](../architecture/parity-evidence.md).
+Report real host delivery separately. These tests do not establish Windows
+Claude support, tracked queue behavior, cross-host delivery or a live turn.
+
 ## Verification
 
 On macOS arm64 with Python 3.13, the following checks passed. The first group exercised approval, stable member identity across restarts, rejection of stale owner grants, lock exclusion, binding pin checks, non-overwrite and dependency boundaries. The second group exercised migration and bounded confirmation through production Slack and Feishu adapters with synthetic provider HTTP responses. Neither group verifies a live external account or a native Windows installation.
