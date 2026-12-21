@@ -107,7 +107,14 @@ provider. Assert the attached lease kind and inspect actual transport traffic.
 | Feishu | `test_v1[feishu-wake_and_invitations]` | `test_negative[feishu-wake_and_invitations]` | Public wire trace unchanged from baseline |
 
 - **Positive.** One pending invitation, room hidden until acceptance, one
-  membership after retry. Disconnect the granted recipient. Retry the same
+  membership after retry. On POSIX disconnect the Claude transport. On Windows,
+  [MCP–Client v1](mcp-client-v1.md) (wake address, line 190 at 502adf64)
+  specifies that DSH leases persist. With the Client running and wake connected,
+  disconnect only MCP and require exactly one delivery before MCP reconnects.
+  For the separate offline interval on a running designated Client, call
+  `release_wake` before disconnect and `connect_wake` after reconnect
+  (lines 121–122 and 246). Native also exercises a full Client shutdown
+  and restart. Retry the same
   mention and require the same receipt with no offline submission. Reconnect
   the same member and require one authenticated wake for that session and
   message, plus one matching notification. Retry the event-keyed reply and
@@ -116,8 +123,11 @@ provider. Assert the attached lease kind and inspect actual transport traffic.
 - **Negative.** Refuse revoked and expired invitations, keep the room hidden,
   then accept a fresh invitation. Without a room grant, deliver only the
   notification. Force a handoff with wake disabled, refuse the displaced
-  binding and verify the successor receives its notification. Neither
-  mention may submit a wake.
+  binding and require exactly one matching successor inbox event. Neither
+  mention may submit a wake. The attached Windows controller must receive
+  exactly one authenticated displacement control for the old session and
+  no other request. Exclude both mention bodies and event identifiers from
+  that control.
 
 On POSIX retain the `claude-code` lease, real Unix socket driver, auth and
 user frame assertions, and zero DSH attempts. On Windows require a `dsh`
