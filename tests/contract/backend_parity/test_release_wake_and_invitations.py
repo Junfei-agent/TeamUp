@@ -36,6 +36,37 @@ async def check_attachment(peers):
     assert (peers.controller is not None) == (expected == "dsh")
 
 
+async def matching_event(peer, room, message):
+    async with asyncio.timeout(10):
+        while True:
+            rows = (await tool(peer, "notifications"))["notifications"]
+            matches = [row for row in rows if row.get("message_id") == message["message_id"]]
+            if matches:
+                (event,) = matches
+                assert event["room_id"] == room
+                return event["event_id"]
+            await asyncio.sleep(0.05)
+
+
+async def check_persistent_lease(peers, room, member):
+    await check_attachment(peers)
+    await peers.disconnect_mcp()
+    ping = await mention(peers.a, room, member, "mcp-only")
+    assert await mention(peers.a, room, member, "mcp-only") == ping
+    async with asyncio.timeout(15):
+        while len(peers.received) < 2:
+            await asyncio.sleep(0.05)
+    _, wake = peers.received
+    assert peers.controller.attempts == 2
+    assert wake["sessionId"] == peers.controller.session_id
+    await peers.reconnect_mcp()
+    assert await register(peers.b, "Reader") == member
+    event = await matching_event(peers.b, room, ping)
+    assert f"Event: {event}, message msg-{ping['message_id']}" in wake["text"].splitlines()
+    await tool(peers.b, "notifications", complete_event_ids=[event])
+    assert len(peers.received) == peers.controller.attempts == 2
+
+
 async def run_wake(provider):
     async with peers_for(provider, harness=True) as peers:
         lead = peers.a
@@ -109,6 +140,7 @@ async def run_wake(provider):
         assert len(peers.received) == 1
         if peers.controller:
             assert peers.controller.attempts == 1
+            await check_persistent_lease(peers, room, member)
         if provider != "native":
             assert peers.wire.requests == before
 
@@ -146,12 +178,7 @@ async def reject(provider):
         await peers.grant_wake()
         await check_attachment(peers)
         ping = await mention(lead, room, member, "permission-denied")
-        async with asyncio.timeout(10):
-            while not any(
-                n.get("message_id") == ping["message_id"]
-                for n in (await tool(peer, "notifications"))["notifications"]
-            ):
-                await asyncio.sleep(0.05)
+        denied = await matching_event(peer, room, ping)
         assert not peers.received
         if peers.controller:
             assert peers.controller.attempts == 0
@@ -165,21 +192,22 @@ async def reject(provider):
         assert status["displaced"] and not status["wake_connected"]
         await tool(peer, "list_rooms", error="binding_displaced")
         next_ping = await mention(lead, room, member, "after-handoff")
-        async with asyncio.timeout(10):
-            while not any(
-                n.get("message_id") == next_ping["message_id"]
-                for n in (await tool(successor, "notifications"))["notifications"]
-            ):
-                await asyncio.sleep(0.05)
+        delivered = await matching_event(successor, room, next_ping)
+        assert delivered != denied
         if peers.controller:
-            # The displaced session receives a system notice, never a mention.
-            assert peers.controller.attempts == len(peers.received)
-            assert len(peers.received) <= 1
-            for notice in peers.received:
-                assert notice["text"].startswith(
-                    "[TeamUp system notice — DO NOT RECONNECT]"
-                )
-                assert "wake_event_id" not in notice["text"]
+            async with asyncio.timeout(10):
+                while not peers.received:
+                    await asyncio.sleep(0.05)
+            (notice,) = peers.received
+            assert notice["sessionId"] == peers.controller.session_id
+            text = notice["text"]
+            assert text.startswith("[TeamUp system notice — DO NOT RECONNECT]")
+            assert "wake_event_id" not in text
+            for event in (denied, delivered):
+                assert f"Event: {event}" not in text
+                assert f"wake-{event}" not in text
+            assert await matching_event(successor, room, next_ping) == delivered
+            assert peers.controller.attempts == len(peers.received) == 1
         for row in peers.received:
             assert "permission-denied" not in str(row)
             assert "after-handoff" not in str(row)

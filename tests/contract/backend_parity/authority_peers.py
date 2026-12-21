@@ -452,6 +452,10 @@ class Peers:
     async def reconnect_b(self):
         self.b = await self._agent(self._b_stack, 1)
 
+    # Only the MCP peer exits. The designated Client stays running.
+    disconnect_mcp = disconnect_b
+    reconnect_mcp = reconnect_b
+
 
 @asynccontextmanager
 async def authority_peers(provider, root, *, secure_private=True, harness=False):

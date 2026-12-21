@@ -281,7 +281,14 @@ class NativePeers:
 
     async def reconnect_b(self):
         self.reader.enter_context(self.bob.daemon())
-        self.b = await self.reader.enter_async_context(self.bob.agent(self.env))
+        self.mcp = await self.reader.enter_async_context(AsyncExitStack())
+        await self.reconnect_mcp()
+
+    async def disconnect_mcp(self):
+        await self.mcp.aclose()
+
+    async def reconnect_mcp(self):
+        self.b = await self.mcp.enter_async_context(self.bob.agent(self.env))
 
     async def grant_wake(self, *rooms):
         self.bob.grant_wake(*rooms)
