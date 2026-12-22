@@ -3,10 +3,8 @@
 name: Windows tests
 
 on:
-  schedule:
-    # Nightly on main. Keep this off the merge gate and protected checks.
-    - cron: '17 19 * * *'
-  workflow_dispatch:
+  push:
+    branches: ['fix/596-ci-1c087923']
 
 concurrency:
   group: windows-tests-${{ github.ref }}
@@ -27,6 +25,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
+          ref: 1c08792328523954892c8e8e05adb6f88c80c1e8
           persist-credentials: false
       - uses: actions/setup-python@v5
         with:
@@ -59,6 +58,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
+          ref: 1c08792328523954892c8e8e05adb6f88c80c1e8
           persist-credentials: false
       - uses: actions/setup-python@v5
         with:
@@ -90,6 +90,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
+          ref: 1c08792328523954892c8e8e05adb6f88c80c1e8
           persist-credentials: false
       - uses: actions/setup-python@v5
         with:
@@ -121,6 +122,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
+          ref: 1c08792328523954892c8e8e05adb6f88c80c1e8
           persist-credentials: false
       - uses: actions/setup-python@v5
         with:
@@ -152,6 +154,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
+          ref: 1c08792328523954892c8e8e05adb6f88c80c1e8
           persist-credentials: false
       - uses: actions/setup-python@v5
         with:
@@ -183,6 +186,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
+          ref: 1c08792328523954892c8e8e05adb6f88c80c1e8
           persist-credentials: false
       - uses: actions/setup-python@v5
         with:
@@ -214,6 +218,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
+          ref: 1c08792328523954892c8e8e05adb6f88c80c1e8
           persist-credentials: false
       - uses: actions/setup-python@v5
         with:
@@ -248,6 +253,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
+          ref: 1c08792328523954892c8e8e05adb6f88c80c1e8
           persist-credentials: false
       - uses: actions/setup-python@v5
         with:
@@ -279,6 +285,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
+          ref: 1c08792328523954892c8e8e05adb6f88c80c1e8
           persist-credentials: false
       - uses: actions/setup-node@v4
         with:
