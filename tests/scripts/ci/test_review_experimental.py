@@ -499,7 +499,7 @@ def test_experimental_pr_touching_protected_file_still_requires_ready() -> None:
         (
             [make_pull(base_ref="experimental", draft=False), make_pull(base_ref="experimental", draft=True)],
             "the pull request is a draft",
-            True,
+            False,
         ),
         (
             [
