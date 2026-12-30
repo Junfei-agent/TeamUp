@@ -688,3 +688,184 @@ def test_other_target_branch_skips_review_in_model_workflow() -> None:
         assert not model_review_runs_for(pull, SHA), (
             f"model.yml must not run review-pr for target branch {branch!r}"
         )
+
+
+# --- Follow-up cases from PR #985 review (773fcb53) ----------------------------
+
+
+@pytest.mark.parametrize("new_base", ["experimental", "main"])
+def test_retarget_to_reviewed_base_reenables_review_and_limits_for_same_sha(
+    monkeypatch: pytest.MonkeyPatch,
+    new_base: str,
+) -> None:
+    """Same commit after a base change: an earlier ``never=1`` base-branch statement
+    stops suppressing review dispatch/reruns and ``1 · Automation Limits`` once the PR
+    targets ``experimental`` or ``main``; the gate stays pending until a qualifying
+    review or authorized ``ready``."""
+    monkeypatch.setattr(time, "time", lambda: SWEEP_NOW)
+    old_reason = "the base branch is `release/1.0`; the robot reviews `main` and `experimental`"
+    pull = make_pull(base_ref=new_base, sha=SHA, author_association="OWNER")
+    gh = FakeGateGitHub(pull)
+    gh.review_list = [no_review_comment(SHA, old_reason, never=True)]
+    gh.review_run_list = [{**REVIEW_RUN, "run_attempt": 1}]
+
+    # Sweep re-runs the old completed run instead of staying suppressed.
+    auto(gh, 7, REQUIRED, RUN_URL, wait=False)
+    assert gh.reran == ["/actions/runs/11/rerun"]
+    assert gh.posted[-1][1] == "pending"
+
+    # With no prior run on this SHA, request_review dispatches a fresh review.
+    gh.review_run_list = []
+    note = request_review(gh, pull, sweeping=False, now=SWEEP_NOW)
+    assert note == "review requested"
+    assert gh.dispatched == [(7, SHA, False)]
+
+    # Exhausting reruns on the now-eligible PR trips 1 · Automation Limits.
+    gh.review_run_list = [{**REVIEW_RUN, "run_attempt": REVIEW_RERUNS}]
+    verdicts = layer1_verdicts(gh, pull, ready=False)
+    assert verdicts[LIMITS_STATUS] == (
+        "failure",
+        f"the review re-ran {REVIEW_RERUNS} times without a verdict",
+    )
+
+    # Gate stays pending until a qualifying review (or authorized ready) arrives.
+    gh.review_list.append({**CLEAN_REVIEW, "submitted_at": "2026-10-20T04:05:10Z"})
+    auto(gh, 7, REQUIRED, RUN_URL)
+    assert gh.posted[-1] == (SHA, "success", AUTO_SUCCESS)
+
+
+def test_author_becoming_eligible_reenables_review_and_limits_for_same_sha(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Same commit after author eligibility changes: an earlier ``never=1`` outside-author
+    statement stops suppressing review dispatch/reruns and ``1 · Automation Limits`` once
+    the author is a collaborator; the gate stays pending until a qualifying review or
+    authorized ``ready``."""
+    monkeypatch.setattr(time, "time", lambda: SWEEP_NOW)
+    old_reason = "the author is not a collaborator"
+    pull = make_pull(base_ref="experimental", sha=SHA, author_association="COLLABORATOR")
+    gh = FakeGateGitHub(pull)
+    gh.review_list = [no_review_comment(SHA, old_reason, never=True)]
+    gh.review_run_list = [{**REVIEW_RUN, "run_attempt": 1}]
+
+    # Sweep re-runs instead of treating never=1 as permanent for this SHA.
+    auto(gh, 7, REQUIRED, RUN_URL, wait=False)
+    assert gh.reran == ["/actions/runs/11/rerun"]
+    assert gh.posted[-1][1] == "pending"
+
+    # With no prior run on this SHA, request_review dispatches a fresh review.
+    gh.review_run_list = []
+    note = request_review(gh, pull, sweeping=False, now=SWEEP_NOW)
+    assert note == "review requested"
+    assert gh.dispatched == [(7, SHA, False)]
+
+    # Exhausting reruns on the now-eligible PR trips 1 · Automation Limits.
+    gh.review_run_list = [{**REVIEW_RUN, "run_attempt": REVIEW_RERUNS}]
+    verdicts = layer1_verdicts(gh, pull, ready=False)
+    assert verdicts[LIMITS_STATUS] == (
+        "failure",
+        f"the review re-ran {REVIEW_RERUNS} times without a verdict",
+    )
+
+    # Authorized `ready` still unblocks the gate.
+    gh.pr = make_pull(
+        base_ref="experimental",
+        sha=SHA,
+        author_association="COLLABORATOR",
+        labels=[{"name": LABEL}],
+    )
+    auto(gh, 7, REQUIRED, RUN_URL)
+    assert gh.posted[-1] == (SHA, "success", OVERRIDE_SUCCESS)
+
+
+def test_publish_review_reports_transient_draft_reason_when_draft_at_entry(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Draft at the start: ``publish_review`` reports the draft reason as transient
+    (``never=0``) for the same open head instead of returning silently."""
+    draft_pull = make_pull(base_ref="experimental", sha=SHA, draft=True, state="open")
+    gh = FakeWorkerGitHub([draft_pull, draft_pull])
+    monkeypatch.setattr(
+        model_worker, "result", lambda kind, **inputs: {"status": "no-review"}
+    )
+
+    returned = model_worker.publish_review(gh, 7, SHA, "0")
+    assert returned == "the pull request is a draft"
+    assert len(gh.posted_reviews) == 1
+    posted = gh.posted_reviews[0]
+    assert posted["commit_id"] == SHA
+    assert posted["event"] == "COMMENT"
+    assert posted["body"] == no_review_body(
+        SHA, "the pull request is a draft", never=False
+    )
+
+
+def test_publish_review_draft_to_ready_during_run_stays_transient_and_gate_reruns(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Draft to ready during the run: ``publish_review`` does not return silently on
+    a draft entry; it records a transient (``never=0``) no-review statement on the
+    open head so the gate re-runs the review once the PR is ready."""
+    monkeypatch.setattr(time, "time", lambda: SWEEP_NOW)
+    draft_pull = make_pull(base_ref="experimental", sha=SHA, draft=True, state="open")
+    ready_pull = make_pull(base_ref="experimental", sha=SHA, draft=False, state="open")
+    worker_gh = FakeWorkerGitHub([draft_pull, ready_pull])
+    monkeypatch.setattr(
+        model_worker, "result", lambda kind, **inputs: {"status": "no-review"}
+    )
+
+    returned = model_worker.publish_review(worker_gh, 7, SHA, "0")
+    assert returned in (
+        "the pull request is a draft",
+        "the private review run ended without a review",
+    )
+    assert len(worker_gh.posted_reviews) == 1
+    posted = worker_gh.posted_reviews[0]
+    assert posted["commit_id"] == SHA
+    assert posted["event"] == "COMMENT"
+    assert posted["body"] == no_review_body(SHA, returned, never=False)
+
+    # Once ready, the gate sees never=0 and re-runs the review for the same head.
+    gate_gh = FakeGateGitHub(ready_pull)
+    gate_gh.review_list = [
+        {
+            "user": {"login": REVIEW_AUTHOR},
+            "body": posted["body"],
+            "submitted_at": REVIEWED_AT,
+        }
+    ]
+    gate_gh.review_run_list = [{**REVIEW_RUN, "run_attempt": 1}]
+    auto(gate_gh, 7, REQUIRED, RUN_URL, wait=False)
+    assert gate_gh.reran == ["/actions/runs/11/rerun"]
+    assert gate_gh.posted[-1][1] == "pending"
+
+
+@pytest.mark.parametrize(
+    "after_pull",
+    [
+        pytest.param(
+            make_pull(base_ref="experimental", sha=OTHER_SHA, state="open"),
+            id="new-commit-during-run",
+        ),
+        pytest.param(
+            make_pull(base_ref="experimental", sha=SHA, state="closed"),
+            id="closed-during-run",
+        ),
+    ],
+)
+def test_publish_review_skips_no_review_publication_when_head_replaced_or_pr_closed(
+    monkeypatch: pytest.MonkeyPatch,
+    after_pull: dict[str, Any],
+) -> None:
+    """New commit (or close) during the run: after ``{"status": "no-review"}``,
+    ``publish_review`` rechecks open state and head SHA and posts nothing if the
+    head was replaced or the PR was closed."""
+    before_pull = make_pull(base_ref="experimental", sha=SHA, state="open", draft=False)
+    gh = FakeWorkerGitHub([before_pull, after_pull])
+    monkeypatch.setattr(
+        model_worker, "result", lambda kind, **inputs: {"status": "no-review"}
+    )
+
+    returned = model_worker.publish_review(gh, 7, SHA, "0")
+    assert returned is None
+    assert gh.posted_reviews == []
